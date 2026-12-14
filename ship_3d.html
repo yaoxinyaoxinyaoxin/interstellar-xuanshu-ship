@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>玄枢号 XUANSHU-1 · 环形星际飞船 — 外观预览</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#04060c;}
+  #cv{display:block;width:100vw;height:100vh;cursor:grab;touch-action:none;}
+  #cv:active{cursor:grabbing;}
+  #hud{position:fixed;top:14px;left:16px;color:#8fa6bf;
+    font:12px/1.9 ui-monospace,Menlo,Consolas,monospace;
+    user-select:none;pointer-events:none;text-shadow:0 1px 3px #000;}
+  #hud b{color:#dce8f4;font-size:15px;letter-spacing:3px;}
+  #hud .dim{color:#5c7089;}
+  #btnAuto{position:fixed;top:14px;right:16px;cursor:pointer;color:#9fc0e0;
+    background:rgba(10,18,30,.75);border:1px solid #2c4a68;border-radius:4px;
+    padding:6px 12px;font:12px ui-monospace,Menlo,monospace;letter-spacing:1px;}
+  #btnAuto.on{color:#ffd9a0;border-color:#8a6a3a;}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hud"><b>玄枢号 XUANSHU-1</b><br>环形星际飞船 · 外观预览<br>
+<span class="dim">拖拽环绕 · 滚轮缩放 · 下方暖光为吸积盘反弹光</span></div>
+<button id="btnAuto" class="on">自动旋转:开</button>
+<script>
+"use strict";
+/* =====================================================================
+   玄枢号 XUANSHU-1 —— 原创环形星际飞船 · 外观预览
+   纯 WebGL 手写渲染(GLSL ES 1.00,WebGL1/2 上下文均可),零外部依赖,
+   可直接以 file:// 离线打开。
+   结构:主居住环(旋转产生重力)+ 中央毂舱 + 4 辐条 + 对接鼻锥
+        + 两侧散热器板 + 4 引擎舱(自发光辉光)
+   光照:单一冷白主键光 + 深空环境光 + 下方暖色吸积盘反弹光 + 引擎自发光,
+        金属/陶瓷质感用 Blinn-Phong 高光 + 菲涅尔边缘光近似。
+===================================================================== */
+
+/* ---------------- 极简矩阵库(列主序 4x4,与 WebGL 一致) ---------------- */
+function mMul(a,b){const o=new Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++)
+    o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];
+  return o;}
+function mTrans(x,y,z){return [1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];}
+function mRotX(t){const c=Math.cos(t),s=Math.sin(t);return [1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1];}
+function mRotY(t){const c=Math.cos(t),s=Math.sin(t);return [c,0,-s,0,0,1,0,0,s,0,c,0,0,0,0,1];}
+function mRotZ(t){const c=Math.cos(t),s=Math.sin(t);return [c,s,0,0,-s,c,0,0,0,0,1,0,0,0,0,1];}
+function mPersp(fov,asp,near,far){const f=1/Math.tan(fov/2),nf=1/(near-far);
+  return [f/asp,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];}
+function mLookAt(e,c,up){
+  let z0=e[0]-c[0],z1=e[1]-c[1],z2=e[2]-c[2];
+  let l=Math.hypot(z0,z1,z2);z0/=l;z1/=l;z2/=l;
+  let x0=up[1]*z2-up[2]*z1,x1=up[2]*z0-up[0]*z2,x2=up[0]*z1-up[1]*z0;
+  l=Math.hypot(x0,x1,x2)||1;x0/=l;x1/=l;x2/=l;
+  const y0=z1*x2-z2*x1,y1=z2*x0-z0*x2,y2=z0*x1-z1*x0;
+  return [x0,y0,z0,0, x1,y1,z1,0, x2,y2,z2,0,
+    -(x0*e[0]+x1*e[1]+x2*e[2]),-(y0*e[0]+y1*e[1]+y2*e[2]),-(z0*e[0]+z1*e[1]+z2*e[2]),1];}
+
+/* ---------------- 程序化几何生成(全部朝外 CCW 绕序) ---------------- */
+/* 环面:主半径 R,管半径 r,轴向为 Z,环位于 XY 平面 */
+function meshTorus(R,r,su,sv){
+  const pos=[],nrm=[],idx=[];
+  for(let i=0;i<=su;i++){const u=i/su*2*Math.PI,cu=Math.cos(u),su_=Math.sin(u);
+    for(let j=0;j<=sv;j++){const v=j/sv*2*Math.PI,cv=Math.cos(v),sv_=Math.sin(v);
+      pos.push((R+r*cv)*cu,(R+r*cv)*su_,r*sv_);
+      nrm.push(cv*cu,cv*su_,sv_);}}
+  for(let i=0;i<su;i++)for(let j=0;j<sv;j++){
+    const a=i*(sv+1)+j,b=a+sv+1;
+    idx.push(a,b,a+1, b,b+1,a+1);}
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+/* 圆锥台/圆柱:轴向 Z,居中;底半径 rB 在 -h/2,顶半径 rT 在 +h/2 */
+function meshCyl(rB,rT,h,seg,capB,capT){
+  const pos=[],nrm=[],idx=[];
+  for(let i=0;i<=seg;i++){const a=i/seg*2*Math.PI,ca=Math.cos(a),sa=Math.sin(a);
+    let nx=h*ca,ny=h*sa,nz=rB-rT;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+    pos.push(rB*ca,rB*sa,-h/2);nrm.push(nx,ny,nz);
+    pos.push(rT*ca,rT*sa, h/2);nrm.push(nx,ny,nz);}
+  for(let i=0;i<seg;i++){const a=2*i;idx.push(a,a+2,a+1, a+1,a+2,a+3);}
+  function cap(r,z,ny,flip){ // 端盖:flip=true 法线 -Z
+    const c0=pos.length/3;
+    pos.push(0,0,z);nrm.push(0,0,ny);
+    for(let i=0;i<=seg;i++){const a=i/seg*2*Math.PI;
+      pos.push(r*Math.cos(a),r*Math.sin(a),z);nrm.push(0,0,ny);}
+    for(let i=0;i<seg;i++){
+      if(flip)idx.push(c0,c0+2+i,c0+1+i); else idx.push(c0,c0+1+i,c0+2+i);}}
+  if(capB)cap(rB,-h/2,-1,true);
+  if(capT)cap(rT, h/2, 1,false);
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+/* 长方体:半长 hx,hy,hz */
+function meshBox(hx,hy,hz){
+  const pos=[],nrm=[],idx=[];
+  function quad(p0,p1,p2,p3,n){const b=pos.length/3,ps=[p0,p1,p2,p3];
+    for(let k=0;k<4;k++){pos.push(ps[k][0],ps[k][1],ps[k][2]);nrm.push(n[0],n[1],n[2]);}
+    idx.push(b,b+1,b+2, b,b+2,b+3);}
+  quad([-hx,-hy, hz],[ hx,-hy, hz],[ hx, hy, hz],[-hx, hy, hz],[0,0, 1]);
+  quad([ hx,-hy,-hz],[-hx,-hy,-hz],[-hx, hy,-hz],[ hx, hy,-hz],[0,0,-1]);
+  quad([ hx,-hy, hz],[ hx,-hy,-hz],[ hx, hy,-hz],[ hx, hy, hz],[ 1,0,0]);
+  quad([-hx,-hy,-hz],[-hx,-hy, hz],[-hx, hy, hz],[-hx, hy,-hz],[-1,0,0]);
+  quad([-hx, hy, hz],[ hx, hy, hz],[ hx, hy,-hz],[-hx, hy,-hz],[0, 1,0]);
+  quad([-hx,-hy,-hz],[ hx,-hy,-hz],[ hx,-hy, hz],[-hx,-hy, hz],[0,-1,0]);
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+/* 球体:轴向 Z */
+function meshSphere(r,su,sv){
+  const pos=[],nrm=[],idx=[];
+  for(let i=0;i<=su;i++){const u=i/su*2*Math.PI,cu=Math.cos(u),su_=Math.sin(u);
+    for(let j=0;j<=sv;j++){const v=j/sv*Math.PI,svv=Math.sin(v),cv=Math.cos(v);
+      const x=svv*cu,y=svv*su_,z=cv;
+      pos.push(r*x,r*y,r*z);nrm.push(x,y,z);}}
+  for(let i=0;i<su;i++)for(let j=0;j<sv;j++){
+    const a=i*(sv+1)+j,b=a+sv+1;
+    idx.push(a,a+1,b, b,a+1,b+1);}
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+/* 圆盘:法线朝 -Z(用于引擎喷口辉光) */
+function meshDisc(r,seg){
+  const pos=[0,0,0],nrm=[0,0,-1],idx=[];
+  for(let i=0;i<=seg;i++){const a=i/seg*2*Math.PI;
+    pos.push(r*Math.cos(a),r*Math.sin(a),0);nrm.push(0,0,-1);}
+  for(let i=0;i<seg;i++)idx.push(0,i+2,i+1);
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+
+/* ---------------- WebGL 初始化 ---------------- */
+const cv=document.getElementById('cv');
+const glOpts={antialias:true,alpha:false,depth:true};
+const gl=cv.getContext('webgl2',glOpts)||cv.getContext('webgl',glOpts);
+if(!gl){document.getElementById('hud').innerHTML='<b>当前浏览器不支持 WebGL</b>';}
+
+function compile(type,src){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));return s;}
+function makeProg(vs,fs){const p=gl.createProgram();
+  gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));
+  gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));
+  return p;}
+
+/* ---------------- 船体着色器 ---------------- */
+const VS_SRC=[
+'attribute vec3 aPos;',
+'attribute vec3 aNrm;',
+'uniform mat4 uProj,uView,uModel;',
+'varying vec3 vN,vW,vL;',
+'void main(){',
+'  vec4 w=uModel*vec4(aPos,1.0);',
+'  vW=w.xyz;',
+'  vN=(uModel*vec4(aNrm,0.0)).xyz;', // 模型矩阵仅含旋转+平移,可直接作法线矩阵
+'  vL=aPos;',
+'  gl_Position=uProj*uView*w;',
+'}'].join('\n');
+
+const FS_SRC=[
+'precision highp float;',
+'varying vec3 vN,vW,vL;',
+'uniform vec3 uEye,uColor,uEmis,uClipN;',
+'uniform float uMetal,uRough,uEmisK,uPanel,uWire,uClip,uSection,uGlow;',
+'void main(){',
+'  if(uWire>0.5){gl_FragColor=vec4(0.62,0.78,0.92,1.0);return;}', // 线框模式:平涂
+'  vec3 N=normalize(vN);',
+'  vec3 V=normalize(uEye-vW);',
+'  if(!gl_FrontFacing)N=-N;', // 双面光照,避免背面发黑
+'  if(uClip>0.5&&dot(vW,uClipN)>0.0)discard;', // 剖切平面:剔除 y>0 半边
+'  if(uSection>0.5){', // 剖切背面色:模拟被切开的实体材料(暖橙)
+'    vec3 Ls=normalize(vec3(0.55,0.75,0.5));',
+'    float dl=0.35+0.65*max(dot(N,Ls),0.0);',
+'    gl_FragColor=vec4(vec3(0.92,0.48,0.22)*dl,1.0);return;}',
+'  if(uGlow>0.5){', // 引擎辉光:径向渐变,白热核心→橙色边缘
+'    float rr=length(vL.xy)/3.9;',
+'    vec3 gc=mix(vec3(1.0,0.78,0.48),vec3(1.0,0.34,0.07),rr);',
+'    gl_FragColor=vec4(gc*(2.6-1.4*rr),1.0);return;}',
+/* 三光源:冷白主键光 / 下方吸积盘暖色反弹光 / 深空冷补光 */
+'  vec3 L1=normalize(vec3(0.55,0.75,0.50));',
+'  vec3 L2=normalize(vec3(-0.25,-1.00,0.30));',
+'  vec3 L3=normalize(vec3(-0.60,0.15,-0.75));',
+'  vec3 C1=vec3(1.05,1.02,0.97);',
+'  vec3 C2=vec3(1.00,0.42,0.12)*0.95;', // 吸积盘暖色反弹光加强
+'  vec3 C3=vec3(0.30,0.42,0.62)*0.30;',
+'  float sh=mix(120.0,10.0,clamp(uRough,0.0,1.0));',
+'  float d1=max(dot(N,L1),0.0),d2=max(dot(N,L2),0.0),d3=max(dot(N,L3),0.0);',
+'  vec3 H1=normalize(L1+V),H2=normalize(L2+V);',
+'  float s1=pow(max(dot(N,H1),0.0),sh)*(1.0-0.55*uRough);',
+'  float s2=pow(max(dot(N,H2),0.0),sh)*(1.0-0.55*uRough);',
+'  vec3 base=uColor*(0.06+0.92*d1*C1+d2*C2+d3*C3);', // 0.06 为深空环境光
+'  vec3 sc=mix(vec3(0.045),uColor,uMetal);', // 金属的高光带材料色
+'  vec3 spec=sc*(1.15*s1*C1+0.5*s2*C2);',
+'  float fr=pow(1.0-max(dot(N,V),0.0),3.0);', // 菲涅尔边缘光
+'  vec3 rim=fr*(0.30*C1+0.38*C2);',
+'  vec3 col=base+spec+rim;',
+'  if(uPanel>0.5){', // 外壳板缝:细网格暗线,增强工程感
+'    vec3 g=abs(fract(vL*0.75)-0.5);',
+'    float e=min(min(g.x,g.y),g.z);',
+'    col*=0.86+0.14*smoothstep(0.0,0.10,e);}',
+'  col+=uEmis*uEmisK;', // 自发光(引擎辉光/舷窗带)
+'  col=1.0-exp(-col*1.12);', // 简单色调映射
+'  col=pow(col,vec3(0.4545));',
+'  gl_FragColor=vec4(col,1.0);',
+'}'].join('\n');
+
+/* 背景渐变(全屏三角形带):深空蓝黑 + 底部微弱暖光暗示吸积盘 */
+const BG_VS=['attribute vec2 aP;','varying vec2 vUv;',
+'void main(){vUv=aP*0.5+0.5;gl_Position=vec4(aP,0.9999,1.0);}'].join('\n');
+const BG_FS=['precision mediump float;','varying vec2 vUv;',
+'void main(){',
+'  vec3 top=vec3(0.012,0.020,0.045);',
+'  vec3 mid=vec3(0.030,0.045,0.085);',
+'  vec3 col=mix(mid,top,smoothstep(0.0,1.0,vUv.y));',
+'  col+=vec3(0.10,0.045,0.012)*pow(1.0-vUv.y,3.0)*0.8;',
+'  gl_FragColor=vec4(col,1.0);',
+'}'].join('\n');
+
+/* 星空点精灵 */
+const ST_VS=['attribute vec3 aPos;','attribute float aSz;','attribute vec3 aCol;',
+'uniform mat4 uProj,uView;','varying vec3 vC;',
+'void main(){vC=aCol;gl_Position=uProj*uView*vec4(aPos,1.0);gl_PointSize=aSz;}'].join('\n');
+const ST_FS=['precision mediump float;','varying vec3 vC;',
+'void main(){vec2 d=gl_PointCoord-0.5;',
+'  float a=smoothstep(0.5,0.05,length(d));',
+'  gl_FragColor=vec4(vC*a,a);}'].join('\n');
+
+const prog=makeProg(VS_SRC,FS_SRC);
+const U={};
+['uProj','uView','uModel','uEye','uColor','uMetal','uRough','uEmis','uEmisK',
+ 'uPanel','uWire','uClip','uClipN','uSection','uGlow']
+ .forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+const Apos=gl.getAttribLocation(prog,'aPos'), Anrm=gl.getAttribLocation(prog,'aNrm');
+const bgProg=makeProg(BG_VS,BG_FS);
+const bgLoc=gl.getAttribLocation(bgProg,'aP');
+const stProg=makeProg(ST_VS,ST_FS);
+const stUProj=gl.getUniformLocation(stProg,'uProj'), stUView=gl.getUniformLocation(stProg,'uView');
+const stAPos=gl.getAttribLocation(stProg,'aPos'), stASz=gl.getAttribLocation(stProg,'aSz'),
+      stACol=gl.getAttribLocation(stProg,'aCol');
+
+/* ---------------- 星空(固定种子,截图稳定) ---------------- */
+let seed=20261214;
+function rnd(){seed=(seed*16807)%2147483647;return seed/2147483647;}
+const NSTAR=900;
+const sPos=new Float32Array(NSTAR*3),sSz=new Float32Array(NSTAR),sCol=new Float32Array(NSTAR*3);
+for(let i=0;i<NSTAR;i++){
+  const z=rnd()*2-1,ph=rnd()*2*Math.PI,rr=Math.sqrt(Math.max(0,1-z*z));
+  const R0=1500+rnd()*900;
+  sPos[i*3]=rr*Math.cos(ph)*R0;sPos[i*3+1]=z*R0;sPos[i*3+2]=rr*Math.sin(ph)*R0;
+  sSz[i]=1.1+rnd()*2.2;
+  const w=rnd();
+  if(w<0.75){sCol[i*3]=0.75;sCol[i*3+1]=0.82;sCol[i*3+2]=1.0;}
+  else if(w<0.9){sCol[i*3]=1.0;sCol[i*3+1]=0.90;sCol[i*3+2]=0.75;}
+  else{sCol[i*3]=1.0;sCol[i*3+1]=0.70;sCol[i*3+2]=0.55;}}
+function buf(data,target){const b=gl.createBuffer();
+  gl.bindBuffer(target||gl.ARRAY_BUFFER,b);gl.bufferData(target||gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);return b;}
+const bgBuf=buf(new Float32Array([-1,-1, 1,-1, -1,1, 1,1]));
+const stPosB=buf(sPos),stSzB=buf(sSz),stColB=buf(sCol);
+
+/* ---------------- 飞船部件装配 ----------------
+   比例:1 渲染单位 ≈ 2.5 m(详见 ship_design.md)
+   环主半径 42,管半径 7;毂半径 10、长 60;总长约 109 单位 ≈ 272 m */
+function gpu(mesh){
+  const g={pb:gl.createBuffer(),nb:gl.createBuffer(),ib:gl.createBuffer(),n:mesh.idx.length};
+  gl.bindBuffer(gl.ARRAY_BUFFER,g.pb);gl.bufferData(gl.ARRAY_BUFFER,mesh.pos,gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER,g.nb);gl.bufferData(gl.ARRAY_BUFFER,mesh.nrm,gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,g.ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,mesh.idx,gl.STATIC_DRAW);
+  return g;}
+const parts=[];
+function addPart(mesh,opt){
+  const p=Object.assign({color:[0.64,0.68,0.75],metal:0.90,rough:0.32,
+    emis:[0,0,0],emisK:0,panel:0,glow:0,model:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]},opt);
+  p.g=gpu(mesh);parts.push(p);return p;}
+
+const R=42,RT=7; // 居住环主半径 / 管半径
+/* 主居住环(旋转产生重力) */
+addPart(meshTorus(R,RT,120,30),{panel:1});
+/* 舷窗带:环外缘自发光暖色细环 */
+addPart(meshTorus(R+RT+0.15,0.45,120,8),
+  {color:[0.20,0.16,0.10],emis:[1.0,0.82,0.55],emisK:1.6,metal:0,rough:1});
+/* 辐条 ×4:45° 起始,避开两侧散热器 */
+for(let k=0;k<4;k++){
+  const a=Math.PI/4+k*Math.PI/2,ex=Math.sin(a),ey=-Math.cos(a);
+  addPart(meshCyl(1.7,1.7,30,14,true,true),
+    {model:mMul(mTrans(ex*23,ey*23,0),mMul(mRotZ(a),mRotX(Math.PI/2))),
+     color:[0.62,0.65,0.70],metal:0.9,rough:0.40});}
+/* 中央毂舱 */
+addPart(meshCyl(10,10,60,48,true,true),{panel:1});
+/* 毂部加强环 ×3 */
+[-18,-2,14].forEach(z=>addPart(meshTorus(10.25,0.5,48,8),
+  {model:mTrans(0,0,z),color:[0.55,0.58,0.64],metal:0.9,rough:0.45}));
+/* 对接鼻锥 + 对接环 + 对接尖杆 */
+addPart(meshCyl(10,1.6,16,48,false,false),{model:mTrans(0,0,38),panel:1});
+addPart(meshCyl(2.2,2.2,4,24,true,true),
+  {model:mTrans(0,0,48),color:[0.60,0.63,0.68],metal:0.9,rough:0.40});
+addPart(meshCyl(0.7,0.7,6,12,true,true),
+  {model:mTrans(0,0,53),color:[0.70,0.72,0.76],metal:0.9,rough:0.35});
+/* 散热器板 ×2 + 支杆 */
+[-1,1].forEach(s=>{
+  addPart(meshBox(0.5,11,16),
+    {model:mTrans(s*15.5,0,-2),color:[0.90,0.91,0.93],metal:0.15,rough:0.60});
+  addPart(meshCyl(0.8,0.8,5,10,true,true),
+    {model:mMul(mTrans(s*12.75,0,-2),mRotY(Math.PI/2)),
+     color:[0.50,0.53,0.58],metal:0.9,rough:0.50});});
+/* 引擎舱 ×4:舱体 + 收缩喷管 + 自发光辉光盘 */
+for(let k=0;k<4;k++){
+  const a=Math.PI/4+k*Math.PI/2,px=Math.cos(a)*14,py=Math.sin(a)*14;
+  addPart(meshCyl(3.2,3.2,16,24,true,true),
+    {model:mTrans(px,py,-38),color:[0.34,0.36,0.40],metal:0.95,rough:0.42});
+  addPart(meshCyl(4.4,3.4,7,24,false,false),
+    {model:mTrans(px,py,-49.5),color:[0.20,0.21,0.24],metal:0.9,rough:0.50});
+  addPart(meshDisc(3.9,24),
+    {model:mTrans(px,py,-52.6),color:[0,0,0],glow:1,metal:0,rough:1});}
+
+/* ---------------- 交互:拖拽环绕 / 滚轮缩放 / 自动旋转 ---------------- */
+/* 初始机位:后侧 3/4 视角,保证引擎辉光入画 */
+let yaw=2.55,pitch=0.42,dist=162;
+let drag=false,lx=0,ly=0,auto=true;
+cv.addEventListener('pointerdown',e=>{drag=true;lx=e.clientX;ly=e.clientY;
+  cv.setPointerCapture(e.pointerId);});
+cv.addEventListener('pointermove',e=>{
+  if(!drag)return;
+  yaw+=(e.clientX-lx)*0.005;
+  pitch=Math.max(-1.35,Math.min(1.35,pitch+(e.clientY-ly)*0.005));
+  lx=e.clientX;ly=e.clientY;});
+cv.addEventListener('pointerup',()=>{drag=false;});
+cv.addEventListener('pointercancel',()=>{drag=false;});
+cv.addEventListener('wheel',e=>{e.preventDefault();
+  dist=Math.max(70,Math.min(520,dist*Math.exp(e.deltaY*0.0012)));},{passive:false});
+const btnAuto=document.getElementById('btnAuto');
+btnAuto.addEventListener('click',()=>{
+  auto=!auto;
+  btnAuto.textContent='自动旋转:'+(auto?'开':'关');
+  btnAuto.classList.toggle('on',auto);});
+/* URL 机位参数:供无头浏览器多角度截图,如 ?yaw=2.55&pitch=0.42&dist=162&norot=1&ui=0 */
+const QS=new URLSearchParams(location.search);
+if(QS.has('yaw'))yaw=parseFloat(QS.get('yaw'));
+if(QS.has('pitch'))pitch=parseFloat(QS.get('pitch'));
+if(QS.has('dist'))dist=parseFloat(QS.get('dist'));
+if(QS.get('norot')==='1'){auto=false;
+  btnAuto.textContent='自动旋转:关';btnAuto.classList.remove('on');}
+if(QS.get('ui')==='0'){
+  document.getElementById('hud').style.display='none';
+  btnAuto.style.display='none';}
+
+/* ---------------- 渲染循环 ---------------- */
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  const w=Math.max(2,Math.floor(cv.clientWidth*dpr)),h=Math.max(2,Math.floor(cv.clientHeight*dpr));
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}}
+function drawPart(p,mode){
+  gl.bindBuffer(gl.ARRAY_BUFFER,p.g.pb);gl.vertexAttribPointer(Apos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,p.g.nb);gl.vertexAttribPointer(Anrm,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,p.g.ib);
+  gl.uniformMatrix4fv(U.uModel,false,p.model);
+  gl.uniform3fv(U.uColor,p.color);
+  gl.uniform1f(U.uMetal,p.metal);
+  gl.uniform1f(U.uRough,p.rough);
+  gl.uniform3fv(U.uEmis,p.emis);
+  gl.uniform1f(U.uEmisK,p.emisK);
+  gl.uniform1f(U.uPanel,p.panel);
+  gl.uniform1f(U.uGlow,p.glow);
+  gl.drawElements(mode,p.g.n,gl.UNSIGNED_SHORT,0);}
+let last=0;
+function frame(ts){
+  requestAnimationFrame(frame);
+  if(!gl)return;
+  resize();
+  const dt=last?Math.min(0.05,(ts-last)*0.001):0.016;last=ts;
+  if(auto&&!drag)yaw+=0.06*dt; // 缓慢自转,展示全貌
+  const proj=mPersp(40*Math.PI/180,cv.width/cv.height,1,6000);
+  const cp=Math.cos(pitch);
+  const eye=[Math.sin(yaw)*cp*dist,Math.sin(pitch)*dist,Math.cos(yaw)*cp*dist];
+  const view=mLookAt(eye,[0,0,0],[0,1,0]);
+  gl.viewport(0,0,cv.width,cv.height);
+  gl.disable(gl.DEPTH_TEST);gl.depthMask(false);gl.disable(gl.BLEND);
+  gl.clearColor(0.012,0.018,0.04,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  /* 背景渐变 */
+  gl.useProgram(bgProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER,bgBuf);
+  gl.enableVertexAttribArray(bgLoc);
+  gl.vertexAttribPointer(bgLoc,2,gl.FLOAT,false,0,0);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  /* 星空 */
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+  gl.useProgram(stProg);
+  gl.uniformMatrix4fv(stUProj,false,proj);
+  gl.uniformMatrix4fv(stUView,false,view);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stPosB);gl.enableVertexAttribArray(stAPos);
+  gl.vertexAttribPointer(stAPos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stSzB);gl.enableVertexAttribArray(stASz);
+  gl.vertexAttribPointer(stASz,1,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stColB);gl.enableVertexAttribArray(stACol);
+  gl.vertexAttribPointer(stACol,3,gl.FLOAT,false,0,0);
+  gl.drawArrays(gl.POINTS,0,NSTAR);
+  gl.disable(gl.BLEND);
+  /* 船体 */
+  gl.depthMask(true);gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.enableVertexAttribArray(Apos);gl.enableVertexAttribArray(Anrm);
+  gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
+  gl.uniformMatrix4fv(U.uProj,false,proj);
+  gl.uniformMatrix4fv(U.uView,false,view);
+  gl.uniform3fv(U.uEye,eye);
+  gl.uniform1f(U.uWire,0);gl.uniform1f(U.uClip,0);gl.uniform1f(U.uSection,0);
+  gl.uniform1f(U.uGlow,0);
+  gl.uniform3f(U.uClipN,0,1,0);
+  for(let i=0;i<parts.length;i++)drawPart(parts[i],gl.TRIANGLES);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
