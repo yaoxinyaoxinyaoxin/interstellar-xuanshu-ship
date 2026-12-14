@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>玄枢号 XUANSHU-1 · 内部结构工程剖视</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#04060c;}
+  #cv{display:block;width:100vw;height:100vh;cursor:grab;touch-action:none;}
+  #cv:active{cursor:grabbing;}
+  #lines,#labels{position:fixed;inset:0;pointer-events:none;}
+  #lines{z-index:5;}
+  #labels{z-index:6;}
+  .lbl{position:absolute;transform:translateY(-50%);white-space:nowrap;
+    background:rgba(8,14,24,.88);border:1px solid #3d6a94;border-radius:3px;
+    color:#d9e8f6;font:12px/1 ui-monospace,Menlo,Consolas,monospace;
+    padding:4px 8px;letter-spacing:1px;}
+  #panel{position:fixed;top:0;right:0;bottom:0;width:300px;z-index:10;
+    background:rgba(6,10,18,.92);border-left:1px solid #22384e;
+    color:#a9bdd2;font:12px/1.7 ui-monospace,Menlo,Consolas,monospace;
+    padding:14px 14px 10px;box-sizing:border-box;overflow-y:auto;}
+  #ptitle{color:#dce8f4;font-size:15px;letter-spacing:2px;}
+  #ptitle b{display:block;color:#7fa3c8;font-size:12px;font-weight:normal;letter-spacing:1px;margin-top:2px;}
+  #pctrl{margin:12px 0 10px;display:flex;flex-direction:column;gap:8px;}
+  #pctrl .row{display:flex;gap:8px;align-items:center;}
+  #panel button{cursor:pointer;color:#9fc0e0;background:rgba(14,24,38,.9);
+    border:1px solid #2c4a68;border-radius:4px;padding:5px 10px;
+    font:12px ui-monospace,Menlo,monospace;}
+  #panel button.on{color:#ffd9a0;border-color:#8a6a3a;}
+  #lblExp{display:flex;align-items:center;gap:6px;}
+  #sldExp{flex:1;accent-color:#c8863c;}
+  #plist{border-top:1px solid #22384e;margin-top:6px;padding-top:8px;}
+  .pitem{padding:5px 2px;border-bottom:1px dashed #1a2a3a;}
+  .pitem b{color:#cfe0f2;font-weight:normal;}
+  .pitem i{color:#6c8098;font-style:normal;display:block;font-size:11px;line-height:1.5;}
+  #phint{margin-top:10px;color:#5c7089;font-size:11px;}
+  #hud{position:fixed;top:14px;left:16px;z-index:5;color:#8fa6bf;
+    font:12px/1.8 ui-monospace,Menlo,Consolas,monospace;
+    user-select:none;pointer-events:none;text-shadow:0 1px 3px #000;}
+  #hud b{color:#dce8f4;font-size:14px;letter-spacing:2px;}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<svg id="lines"></svg>
+<div id="labels"></div>
+<div id="hud"><b>玄枢号 XUANSHU-1</b> · 工程剖视<br>1 渲染单位 ≈ 2.5 m</div>
+<div id="panel">
+  <div id="ptitle">玄枢号 XUANSHU-1<b>内部结构工程剖视 · 居住环 + 中央毂</b></div>
+  <div id="pctrl">
+    <div class="row">
+      <button id="btnCut" class="on">剖切:开</button>
+      <button id="btnWire">线框:关</button>
+    </div>
+    <div class="row">
+      <label id="lblExp">爆炸<input id="sldExp" type="range" min="0" max="100" value="0"><span id="expVal">0%</span></label>
+    </div>
+  </div>
+  <div id="plist"></div>
+  <div id="phint">拖拽环绕 · 滚轮缩放<br>剖切平面移除 Y&gt;0 半区;爆炸滑块沿各部件轴线分离。</div>
+</div>
+<script>
+"use strict";
+/* =====================================================================
+   玄枢号 XUANSHU-1 —— 内部结构工程剖视图
+   纯 WebGL 手写渲染,零外部依赖,file:// 离线可用。
+   功能:裁剪平面剖开居住环与中央毂 / 中文引线标注(3D→2D 投影)/
+        爆炸视图滑块 / 线框模式 / 部件清单面板
+===================================================================== */
+
+/* ---------------- 极简矩阵库(列主序) ---------------- */
+function mMul(a,b){const o=new Array(16);
+  for(let c=0;c<4;c++)for(let r=0;r<4;r++)
+    o[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];
+  return o;}
+function mTrans(x,y,z){return [1,0,0,0,0,1,0,0,0,0,1,0,x,y,z,1];}
+function mRotX(t){const c=Math.cos(t),s=Math.sin(t);return [1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1];}
+function mRotY(t){const c=Math.cos(t),s=Math.sin(t);return [c,0,-s,0,0,1,0,0,s,0,c,0,0,0,0,1];}
+function mRotZ(t){const c=Math.cos(t),s=Math.sin(t);return [c,s,0,0,-s,c,0,0,0,0,1,0,0,0,0,1];}
+function mPersp(fov,asp,near,far){const f=1/Math.tan(fov/2),nf=1/(near-far);
+  return [f/asp,0,0,0, 0,f,0,0, 0,0,(far+near)*nf,-1, 0,0,2*far*near*nf,0];}
+function mLookAt(e,c,up){
+  let z0=e[0]-c[0],z1=e[1]-c[1],z2=e[2]-c[2];
+  let l=Math.hypot(z0,z1,z2);z0/=l;z1/=l;z2/=l;
+  let x0=up[1]*z2-up[2]*z1,x1=up[2]*z0-up[0]*z2,x2=up[0]*z1-up[1]*z0;
+  l=Math.hypot(x0,x1,x2)||1;x0/=l;x1/=l;x2/=l;
+  const y0=z1*x2-z2*x1,y1=z2*x0-z0*x2,y2=z0*x1-z1*x0;
+  return [x0,y0,z0,0, x1,y1,z1,0, x2,y2,z2,0,
+    -(x0*e[0]+x1*e[1]+x2*e[2]),-(y0*e[0]+y1*e[1]+y2*e[2]),-(z0*e[0]+z1*e[1]+z2*e[2]),1];}
+/* 矩阵 * 点(w=1),返回 [x,y,z,w] */
+function xform(m,p){const x=p[0],y=p[1],z=p[2];
+  return [m[0]*x+m[4]*y+m[8]*z+m[12], m[1]*x+m[5]*y+m[9]*z+m[13],
+          m[2]*x+m[6]*y+m[10]*z+m[14], m[3]*x+m[7]*y+m[11]*z+m[15]];}
+
+/* ---------------- 程序化几何(朝外 CCW) ---------------- */
+function meshTorus(R,r,su,sv){
+  const pos=[],nrm=[],idx=[];
+  for(let i=0;i<=su;i++){const u=i/su*2*Math.PI,cu=Math.cos(u),su_=Math.sin(u);
+    for(let j=0;j<=sv;j++){const v=j/sv*2*Math.PI,cv=Math.cos(v),sv_=Math.sin(v);
+      pos.push((R+r*cv)*cu,(R+r*cv)*su_,r*sv_);nrm.push(cv*cu,cv*su_,sv_);}}
+  for(let i=0;i<su;i++)for(let j=0;j<sv;j++){
+    const a=i*(sv+1)+j,b=a+sv+1;idx.push(a,b,a+1, b,b+1,a+1);}
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+function meshCyl(rB,rT,h,seg,capB,capT){
+  const pos=[],nrm=[],idx=[];
+  for(let i=0;i<=seg;i++){const a=i/seg*2*Math.PI,ca=Math.cos(a),sa=Math.sin(a);
+    let nx=h*ca,ny=h*sa,nz=rB-rT;const l=Math.hypot(nx,ny,nz)||1;nx/=l;ny/=l;nz/=l;
+    pos.push(rB*ca,rB*sa,-h/2);nrm.push(nx,ny,nz);
+    pos.push(rT*ca,rT*sa, h/2);nrm.push(nx,ny,nz);}
+  for(let i=0;i<seg;i++){const a=2*i;idx.push(a,a+2,a+1, a+1,a+2,a+3);}
+  function cap(r,z,ny,flip){const c0=pos.length/3;
+    pos.push(0,0,z);nrm.push(0,0,ny);
+    for(let i=0;i<=seg;i++){const a=i/seg*2*Math.PI;
+      pos.push(r*Math.cos(a),r*Math.sin(a),z);nrm.push(0,0,ny);}
+    for(let i=0;i<seg;i++){
+      if(flip)idx.push(c0,c0+2+i,c0+1+i);else idx.push(c0,c0+1+i,c0+2+i);}}
+  if(capB)cap(rB,-h/2,-1,true);
+  if(capT)cap(rT, h/2, 1,false);
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+function meshBox(hx,hy,hz){
+  const pos=[],nrm=[],idx=[];
+  function quad(p0,p1,p2,p3,n){const b=pos.length/3,ps=[p0,p1,p2,p3];
+    for(let k=0;k<4;k++){pos.push(ps[k][0],ps[k][1],ps[k][2]);nrm.push(n[0],n[1],n[2]);}
+    idx.push(b,b+1,b+2, b,b+2,b+3);}
+  quad([-hx,-hy, hz],[ hx,-hy, hz],[ hx, hy, hz],[-hx, hy, hz],[0,0, 1]);
+  quad([ hx,-hy,-hz],[-hx,-hy,-hz],[-hx, hy,-hz],[ hx, hy,-hz],[0,0,-1]);
+  quad([ hx,-hy, hz],[ hx,-hy,-hz],[ hx, hy,-hz],[ hx, hy, hz],[ 1,0,0]);
+  quad([-hx,-hy,-hz],[-hx,-hy, hz],[-hx, hy, hz],[-hx, hy,-hz],[-1,0,0]);
+  quad([-hx, hy, hz],[ hx, hy, hz],[ hx, hy,-hz],[-hx, hy,-hz],[0, 1,0]);
+  quad([-hx,-hy,-hz],[ hx,-hy,-hz],[ hx,-hy, hz],[-hx,-hy, hz],[0,-1,0]);
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+function meshSphere(r,su,sv){
+  const pos=[],nrm=[],idx=[];
+  for(let i=0;i<=su;i++){const u=i/su*2*Math.PI,cu=Math.cos(u),su_=Math.sin(u);
+    for(let j=0;j<=sv;j++){const v=j/sv*Math.PI,svv=Math.sin(v),cv=Math.cos(v);
+      const x=svv*cu,y=svv*su_,z=cv;pos.push(r*x,r*y,r*z);nrm.push(x,y,z);}}
+  for(let i=0;i<su;i++)for(let j=0;j<sv;j++){
+    const a=i*(sv+1)+j,b=a+sv+1;idx.push(a,a+1,b, b,a+1,b+1);}
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+function meshDisc(r,seg){
+  const pos=[0,0,0],nrm=[0,0,-1],idx=[];
+  for(let i=0;i<=seg;i++){const a=i/seg*2*Math.PI;
+    pos.push(r*Math.cos(a),r*Math.sin(a),0);nrm.push(0,0,-1);}
+  for(let i=0;i<seg;i++)idx.push(0,i+2,i+1);
+  return {pos:new Float32Array(pos),nrm:new Float32Array(nrm),idx:new Uint16Array(idx)};}
+
+/* ---------------- WebGL 初始化 ---------------- */
+const cv=document.getElementById('cv');
+const gl=cv.getContext('webgl2',{antialias:true,alpha:false})||
+         cv.getContext('webgl',{antialias:true,alpha:false});
+if(!gl)document.getElementById('hud').innerHTML='<b>当前浏览器不支持 WebGL</b>';
+function compile(t,s){const sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);
+  if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(sh));return sh;}
+function makeProg(vs,fs){const p=gl.createProgram();
+  gl.attachShader(p,compile(gl.VERTEX_SHADER,vs));gl.attachShader(p,compile(gl.FRAGMENT_SHADER,fs));
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(p));return p;}
+
+/* 船体着色器:支持剖切丢弃 / 剖切背面色 / 线框平涂 / 引擎辉光渐变 */
+const VS_SRC=[
+'attribute vec3 aPos;','attribute vec3 aNrm;',
+'uniform mat4 uProj,uView,uModel;',
+'varying vec3 vN,vW,vL;',
+'void main(){vec4 w=uModel*vec4(aPos,1.0);vW=w.xyz;',
+'  vN=(uModel*vec4(aNrm,0.0)).xyz;vL=aPos;',
+'  gl_Position=uProj*uView*w;}'].join('\n');
+const FS_SRC=[
+'precision highp float;',
+'varying vec3 vN,vW,vL;',
+'uniform vec3 uEye,uColor,uEmis,uClipN;',
+'uniform float uMetal,uRough,uEmisK,uPanel,uWire,uClip,uSection,uGlow;',
+'void main(){',
+'  vec3 N=normalize(vN);',
+'  vec3 V=normalize(uEye-vW);',
+'  if(!gl_FrontFacing)N=-N;',
+'  if(uClip>0.5&&dot(vW,uClipN)>0.0)discard;', // 剖切:移除 Y>0 半区
+'  if(uWire>0.5){gl_FragColor=vec4(0.62,0.78,0.92,1.0);return;}',
+'  if(uSection>0.5){', // 剖切背面:被切开的实体材料(暖橙)
+'    vec3 Ls=normalize(vec3(0.55,0.75,0.5));',
+'    float dl=0.35+0.65*max(dot(N,Ls),0.0);',
+'    gl_FragColor=vec4(vec3(0.92,0.48,0.22)*dl,1.0);return;}',
+'  if(uGlow>0.5){', // 引擎辉光:白热核心→橙边缘
+'    float rr=length(vL.xy)/3.9;',
+'    vec3 gc=mix(vec3(1.0,0.78,0.48),vec3(1.0,0.34,0.07),rr);',
+'    gl_FragColor=vec4(gc*(2.6-1.4*rr),1.0);return;}',
+'  vec3 L1=normalize(vec3(0.55,0.75,0.50));',
+'  vec3 L2=normalize(vec3(-0.25,-1.00,0.30));',
+'  vec3 L3=normalize(vec3(-0.60,0.15,-0.75));',
+'  vec3 C1=vec3(1.05,1.02,0.97);',
+'  vec3 C2=vec3(1.00,0.42,0.12)*0.95;',
+'  vec3 C3=vec3(0.30,0.42,0.62)*0.30;',
+'  float sh=mix(120.0,10.0,clamp(uRough,0.0,1.0));',
+'  float d1=max(dot(N,L1),0.0),d2=max(dot(N,L2),0.0),d3=max(dot(N,L3),0.0);',
+'  vec3 H1=normalize(L1+V),H2=normalize(L2+V);',
+'  float s1=pow(max(dot(N,H1),0.0),sh)*(1.0-0.55*uRough);',
+'  float s2=pow(max(dot(N,H2),0.0),sh)*(1.0-0.55*uRough);',
+'  vec3 base=uColor*(0.06+0.92*d1*C1+d2*C2+d3*C3);',
+'  vec3 sc=mix(vec3(0.045),uColor,uMetal);',
+'  vec3 spec=sc*(1.15*s1*C1+0.5*s2*C2);',
+'  float fr=pow(1.0-max(dot(N,V),0.0),3.0);',
+'  vec3 rim=fr*(0.30*C1+0.38*C2);',
+'  vec3 col=base+spec+rim;',
+'  if(uPanel>0.5){',
+'    vec3 g=abs(fract(vL*0.75)-0.5);',
+'    float e=min(min(g.x,g.y),g.z);',
+'    col*=0.86+0.14*smoothstep(0.0,0.10,e);}',
+'  col+=uEmis*uEmisK;',
+'  col=1.0-exp(-col*1.12);',
+'  col=pow(col,vec3(0.4545));',
+'  gl_FragColor=vec4(col,1.0);}',
+].join('\n');
+/* 背景渐变 + 星空 */
+const BG_VS=['attribute vec2 aP;','varying vec2 vUv;',
+'void main(){vUv=aP*0.5+0.5;gl_Position=vec4(aP,0.9999,1.0);}'].join('\n');
+const BG_FS=['precision mediump float;','varying vec2 vUv;',
+'void main(){vec3 top=vec3(0.012,0.020,0.045);vec3 mid=vec3(0.030,0.045,0.085);',
+'  vec3 col=mix(mid,top,smoothstep(0.0,1.0,vUv.y));',
+'  col+=vec3(0.10,0.045,0.012)*pow(1.0-vUv.y,3.0)*0.8;',
+'  gl_FragColor=vec4(col,1.0);}'].join('\n');
+const ST_VS=['attribute vec3 aPos;','attribute float aSz;','attribute vec3 aCol;',
+'uniform mat4 uProj,uView;','varying vec3 vC;',
+'void main(){vC=aCol;gl_Position=uProj*uView*vec4(aPos,1.0);gl_PointSize=aSz;}'].join('\n');
+const ST_FS=['precision mediump float;','varying vec3 vC;',
+'void main(){vec2 d=gl_PointCoord-0.5;float a=smoothstep(0.5,0.05,length(d));',
+'  gl_FragColor=vec4(vC*a,a);}'].join('\n');
+
+const prog=makeProg(VS_SRC,FS_SRC);
+const U={};
+['uProj','uView','uModel','uEye','uColor','uMetal','uRough','uEmis','uEmisK',
+ 'uPanel','uWire','uClip','uClipN','uSection','uGlow']
+ .forEach(n=>U[n]=gl.getUniformLocation(prog,n));
+const Apos=gl.getAttribLocation(prog,'aPos'),Anrm=gl.getAttribLocation(prog,'aNrm');
+const bgProg=makeProg(BG_VS,BG_FS),bgLoc=gl.getAttribLocation(bgProg,'aP');
+const stProg=makeProg(ST_VS,ST_FS);
+const stUProj=gl.getUniformLocation(stProg,'uProj'),stUView=gl.getUniformLocation(stProg,'uView');
+const stAPos=gl.getAttribLocation(stProg,'aPos'),stASz=gl.getAttribLocation(stProg,'aSz'),
+      stACol=gl.getAttribLocation(stProg,'aCol');
+
+/* 星空(固定种子) */
+let seed=20261214;
+function rnd(){seed=(seed*16807)%2147483647;return seed/2147483647;}
+const NSTAR=700;
+const sPos=new Float32Array(NSTAR*3),sSz=new Float32Array(NSTAR),sCol=new Float32Array(NSTAR*3);
+for(let i=0;i<NSTAR;i++){
+  const z=rnd()*2-1,ph=rnd()*2*Math.PI,rr=Math.sqrt(Math.max(0,1-z*z));
+  const R0=1500+rnd()*900;
+  sPos[i*3]=rr*Math.cos(ph)*R0;sPos[i*3+1]=z*R0;sPos[i*3+2]=rr*Math.sin(ph)*R0;
+  sSz[i]=1.0+rnd()*1.8;
+  const w=rnd();
+  if(w<0.75){sCol[i*3]=0.75;sCol[i*3+1]=0.82;sCol[i*3+2]=1.0;}
+  else if(w<0.9){sCol[i*3]=1.0;sCol[i*3+1]=0.90;sCol[i*3+2]=0.75;}
+  else{sCol[i*3]=1.0;sCol[i*3+1]=0.70;sCol[i*3+2]=0.55;}}
+function buf(d){const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,d,gl.STATIC_DRAW);return b;}
+const bgBuf=buf(new Float32Array([-1,-1, 1,-1, -1,1, 1,1]));
+const stPosB=buf(sPos),stSzB=buf(sSz),stColB=buf(sCol);
+
+/* ---------------- 部件装配 ----------------
+   ex = 爆炸方向向量(滑块 100% 时的位移);clip = 是否参与剖切 */
+function gpu(mesh){
+  const g={pb:gl.createBuffer(),nb:gl.createBuffer(),ib:gl.createBuffer(),n:mesh.idx.length};
+  gl.bindBuffer(gl.ARRAY_BUFFER,g.pb);gl.bufferData(gl.ARRAY_BUFFER,mesh.pos,gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ARRAY_BUFFER,g.nb);gl.bufferData(gl.ARRAY_BUFFER,mesh.nrm,gl.STATIC_DRAW);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,g.ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,mesh.idx,gl.STATIC_DRAW);
+  return g;}
+const parts=[],P={};
+function addPart(name,mesh,opt){
+  const p=Object.assign({color:[0.64,0.68,0.75],metal:0.90,rough:0.32,
+    emis:[0,0,0],emisK:0,panel:0,glow:0,clip:1,ex:[0,0,0],
+    base:[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],model:null},opt);
+  p.base=opt.model||p.base;p.model=p.base.slice();
+  p.g=gpu(mesh);P[name]=parts.length;parts.push(p);return p;}
+
+const R=42,RT=7;
+const E_RING=[0,0,30],E_NOSE=[0,0,20],E_ENG=[0,0,-18];
+/* —— 居住环组(整体向前爆炸分离)—— */
+addPart('ring',meshTorus(R,RT,120,30),{panel:1,ex:E_RING});
+addPart('ringWin',meshTorus(R+RT+0.15,0.45,120,8),
+  {color:[0.20,0.16,0.10],emis:[1.0,0.82,0.55],emisK:1.6,metal:0,rough:1,ex:E_RING});
+addPart('ringShield',meshTorus(R,6.2,96,20),
+  {color:[0.36,0.37,0.30],metal:0.6,rough:0.6,ex:E_RING});           // 环内辐射屏蔽层
+addPart('deckA',meshTorus(38.5,0.9,96,10),
+  {color:[0.62,0.64,0.68],metal:0.7,rough:0.5,ex:E_RING});           // 重力甲板-内层
+addPart('deckB',meshTorus(45.5,0.9,96,10),
+  {color:[0.62,0.64,0.68],metal:0.7,rough:0.5,ex:E_RING});           // 重力甲板-外层
+addPart('corridor',meshTorus(R,1.5,96,10),
+  {color:[0.30,0.32,0.36],metal:0.5,rough:0.7,ex:E_RING});           // 环内走廊
+/* —— 辐条 ×4(不爆炸,保持连接关系)—— */
+for(let k=0;k<4;k++){
+  const a=Math.PI/4+k*Math.PI/2,ex=Math.sin(a),ey=-Math.cos(a);
+  addPart('spoke'+k,meshCyl(1.7,1.7,30,14,true,true),
+    {model:mMul(mTrans(ex*23,ey*23,0),mMul(mRotZ(a),mRotX(Math.PI/2))),
+     color:[0.62,0.65,0.70],metal:0.9,rough:0.40});}
+/* —— 中央毂组 —— */
+addPart('hub',meshCyl(10,10,60,48,true,true),{panel:1});
+[-18,-2,14].forEach((z,i)=>addPart('hubRing'+i,meshTorus(10.25,0.5,48,8),
+  {model:mTrans(0,0,z),color:[0.55,0.58,0.64],metal:0.9,rough:0.45}));
+addPart('hubShield',meshCyl(9,9,57,40,true,true),
+  {color:[0.33,0.34,0.28],metal:0.5,rough:0.7});                      // 毂内辐射屏蔽层
+/* —— 毂内设备 —— */
+addPart('reactor',meshSphere(3.6,24,16),
+  {model:mTrans(0,0,-6),color:[0.10,0.14,0.20],emis:[0.55,0.78,1.0],emisK:2.0,metal:0,rough:1});
+[-9,-6,-3].forEach((z,i)=>addPart('contRing'+i,meshTorus(4.9,0.45,32,8),
+  {model:mTrans(0,0,z),color:[0.45,0.47,0.52],metal:0.9,rough:0.45}));
+for(let k=0;k<4;k++){
+  const a=Math.PI/4+k*Math.PI/2,tx=Math.cos(a)*6.3,ty=Math.sin(a)*6.3;
+  addPart('tank'+k,meshCyl(2.1,2.1,9,20,true,true),
+    {model:mTrans(tx,ty,9),color:[0.70,0.71,0.74],metal:0.85,rough:0.35,
+     ex:[Math.cos(a)*11,Math.sin(a)*11,0]});}                         // 燃料罐:径向外爆
+addPart('crew0',meshBox(2.4,2.0,4.6),
+  {model:mTrans(-4.3,-0.5,19),color:[0.60,0.63,0.68],metal:0.6,rough:0.5,ex:[-9,0,0]});
+addPart('crew1',meshBox(2.4,2.0,4.6),
+  {model:mTrans(4.3,-0.5,19),color:[0.60,0.63,0.68],metal:0.6,rough:0.5,ex:[9,0,0]});
+addPart('dockMech',meshCyl(1.3,1.3,5,16,true,true),
+  {model:mTrans(0,0,34),color:[0.50,0.52,0.56],metal:0.9,rough:0.4,ex:[0,0,10]});
+/* —— 对接鼻锥组(向前爆炸)—— */
+addPart('nose',meshCyl(10,1.6,16,48,false,false),{model:mTrans(0,0,38),panel:1,ex:E_NOSE});
+addPart('collar',meshCyl(2.2,2.2,4,24,true,true),{model:mTrans(0,0,48),ex:E_NOSE});
+addPart('spike',meshCyl(0.7,0.7,6,12,true,true),{model:mTrans(0,0,53),ex:E_NOSE});
+/* —— 散热器(向两侧爆炸,不参与剖切)—— */
+[-1,1].forEach((s,i)=>{
+  addPart('rad'+i,meshBox(0.5,11,16),
+    {model:mTrans(s*15.5,0,-2),color:[0.90,0.91,0.93],metal:0.15,rough:0.6,
+     clip:0,ex:[s*15,0,0]});
+  addPart('boom'+i,meshCyl(0.8,0.8,5,10,true,true),
+    {model:mMul(mTrans(s*12.75,0,-2),mRotY(Math.PI/2)),
+     color:[0.50,0.53,0.58],metal:0.9,rough:0.5,clip:0,ex:[s*15,0,0]});});
+/* —— 引擎 ×4(向后爆炸,不参与剖切)—— */
+for(let k=0;k<4;k++){
+  const a=Math.PI/4+k*Math.PI/2,px=Math.cos(a)*14,py=Math.sin(a)*14;
+  addPart('pod'+k,meshCyl(3.2,3.2,16,24,true,true),
+    {model:mTrans(px,py,-38),color:[0.34,0.36,0.40],metal:0.95,rough:0.42,clip:0,ex:E_ENG});
+  addPart('noz'+k,meshCyl(4.4,3.4,7,24,false,false),
+    {model:mTrans(px,py,-49.5),color:[0.20,0.21,0.24],metal:0.9,rough:0.5,clip:0,ex:E_ENG});
+  addPart('glow'+k,meshDisc(3.9,24),
+    {model:mTrans(px,py,-52.6),color:[0,0,0],glow:1,metal:0,rough:1,clip:0,ex:E_ENG});}
+const clipped=parts.filter(p=>p.clip);
+
+/* ---------------- 中文引线标注 ---------------- */
+const ANNS=[
+  {part:'ring',    p:[31,-37,0],    dx: 95, dy: 62, t:'主居住环'},
+  {part:'deckB',   p:[-26.6,-38,0], dx:-75, dy: 85, t:'旋转重力甲板'},
+  {part:'spoke0',  p:[0,0,8],       dx:-125,dy: 48, t:'辐条通道'},
+  {part:'nose',    p:[0,-4.7,2],    dx: 90, dy:-72, t:'对接鼻锥'},
+  {part:'reactor', p:[0,-3.5,0],    dx:-145,dy:-28, t:'聚变反应舱'},
+  {part:'tank2',   p:[0,-2.1,0],    dx:-110,dy: 38, t:'燃料罐'},
+  {part:'crew1',   p:[0,-2,0],      dx:125, dy:-38, t:'乘员舱段'},
+  {part:'hubShield',p:[0,-9,-20],   dx:-55, dy:112, t:'辐射屏蔽层'},
+  {part:'rad0',    p:[-0.5,-9,0],   dx:-118,dy:-58, t:'散热器板'},
+  {part:'pod3',    p:[0,-3.2,-4],   dx: 90, dy: 98, t:'引擎舱'}];
+const svg=document.getElementById('lines'),labelsBox=document.getElementById('labels');
+const NS='http://www.w3.org/2000/svg';
+ANNS.forEach(a=>{
+  a.line=document.createElementNS(NS,'line');
+  a.line.setAttribute('stroke','#7fb2d9');a.line.setAttribute('stroke-width','1');
+  a.line.setAttribute('opacity','0.85');
+  a.dot=document.createElementNS(NS,'circle');
+  a.dot.setAttribute('r','3');a.dot.setAttribute('fill','#ffd9a0');
+  svg.appendChild(a.line);svg.appendChild(a.dot);
+  a.el=document.createElement('div');a.el.className='lbl';a.el.textContent=a.t;
+  labelsBox.appendChild(a.el);});
+
+/* ---------------- 部件清单面板 ---------------- */
+const PARTINFO=[
+  ['主居住环','旋转产生离心重力(2.9 rpm ≈ 1 g),容纳生活与农业舱段'],
+  ['旋转重力甲板','环内两层甲板 + 中央走廊,居住/工作/种植分区'],
+  ['辐条通道','连接中央毂与居住环的加压通道,含电梯与管线'],
+  ['对接鼻锥','正对接端口,供穿梭艇与无人货运舱对接'],
+  ['聚变反应舱','氦-3 聚变堆,主动力与全舰电力来源'],
+  ['燃料罐','4 组圆柱罐,贮存推进剂与冷却剂'],
+  ['乘员舱段','长期任务乘员睡眠、医疗与工作区'],
+  ['辐射屏蔽层','水层/聚乙烯复合屏蔽,毂与环双层布置'],
+  ['散热器板','废热辐射板,将反应堆余热排向深空'],
+  ['引擎舱','4 台聚变等离子体主引擎,喷口带辉光'],
+  ['舷窗带','居住环外缘观测窗带,夜间自发光标识'],
+  ['对接机构','鼻锥内自动对接锁紧机构']];
+const plist=document.getElementById('plist');
+PARTINFO.forEach((it,i)=>{
+  const d=document.createElement('div');d.className='pitem';
+  d.innerHTML='<b>'+(i+1)+'. '+it[0]+'</b><i>'+it[1]+'</i>';
+  plist.appendChild(d);});
+
+/* ---------------- 交互 ---------------- */
+let yaw=0.50,pitch=0.58,dist=175;
+let drag=false,lx=0,ly=0;
+let cut=true,wire=false,expT=0;
+cv.addEventListener('pointerdown',e=>{drag=true;lx=e.clientX;ly=e.clientY;
+  cv.setPointerCapture(e.pointerId);});
+cv.addEventListener('pointermove',e=>{
+  if(!drag)return;
+  yaw+=(e.clientX-lx)*0.005;
+  pitch=Math.max(-1.35,Math.min(1.35,pitch+(e.clientY-ly)*0.005));
+  lx=e.clientX;ly=e.clientY;});
+cv.addEventListener('pointerup',()=>{drag=false;});
+cv.addEventListener('pointercancel',()=>{drag=false;});
+cv.addEventListener('wheel',e=>{e.preventDefault();
+  dist=Math.max(80,Math.min(560,dist*Math.exp(e.deltaY*0.0012)));},{passive:false});
+const btnCut=document.getElementById('btnCut'),btnWire=document.getElementById('btnWire'),
+      sldExp=document.getElementById('sldExp'),expVal=document.getElementById('expVal');
+btnCut.addEventListener('click',()=>{cut=!cut;
+  btnCut.textContent='剖切:'+(cut?'开':'关');btnCut.classList.toggle('on',cut);});
+btnWire.addEventListener('click',()=>{wire=!wire;
+  btnWire.textContent='线框:'+(wire?'开':'关');btnWire.classList.toggle('on',wire);});
+sldExp.addEventListener('input',()=>{expT=sldExp.value/100;
+  expVal.textContent=sldExp.value+'%';});
+/* URL 机位/状态参数:供无头浏览器多角度截图与工程图取图 */
+const QS=new URLSearchParams(location.search);
+let TY=-14; // 视点高度偏移
+if(QS.has('yaw'))yaw=parseFloat(QS.get('yaw'));
+if(QS.has('pitch'))pitch=parseFloat(QS.get('pitch'));
+if(QS.has('dist'))dist=parseFloat(QS.get('dist'));
+if(QS.has('ty'))TY=parseFloat(QS.get('ty'));
+if(QS.has('cut')){cut=QS.get('cut')==='1';
+  btnCut.textContent='剖切:'+(cut?'开':'关');btnCut.classList.toggle('on',cut);}
+if(QS.has('wire')){wire=QS.get('wire')==='1';
+  btnWire.textContent='线框:'+(wire?'开':'关');btnWire.classList.toggle('on',wire);}
+if(QS.has('exp')){expT=parseFloat(QS.get('exp'))/100;
+  sldExp.value=QS.get('exp');expVal.textContent=QS.get('exp')+'%';}
+if(QS.get('ui')==='0'){
+  document.getElementById('panel').style.display='none';
+  document.getElementById('hud').style.display='none';}
+if(QS.get('lab')==='0'){
+  document.getElementById('labels').style.display='none';
+  document.getElementById('lines').style.display='none';}
+
+/* ---------------- 渲染 ---------------- */
+function resize(){
+  const dpr=Math.min(window.devicePixelRatio||1,2);
+  const w=Math.max(2,Math.floor(cv.clientWidth*dpr)),h=Math.max(2,Math.floor(cv.clientHeight*dpr));
+  if(cv.width!==w||cv.height!==h){cv.width=w;cv.height=h;}}
+function drawPart(p,mode){
+  gl.bindBuffer(gl.ARRAY_BUFFER,p.g.pb);gl.vertexAttribPointer(Apos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,p.g.nb);gl.vertexAttribPointer(Anrm,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,p.g.ib);
+  gl.uniformMatrix4fv(U.uModel,false,p.model);
+  gl.uniform3fv(U.uColor,p.color);
+  gl.uniform1f(U.uMetal,p.metal);
+  gl.uniform1f(U.uRough,p.rough);
+  gl.uniform3fv(U.uEmis,p.emis);
+  gl.uniform1f(U.uEmisK,p.emisK);
+  gl.uniform1f(U.uPanel,p.panel);
+  gl.uniform1f(U.uGlow,p.glow);
+  gl.drawElements(mode,p.g.n,gl.UNSIGNED_SHORT,0);}
+function frame(){
+  requestAnimationFrame(frame);
+  if(!gl)return;
+  resize();
+  /* 爆炸视图:各部件沿自身轴线平移 */
+  for(let i=0;i<parts.length;i++){const p=parts[i];
+    p.model=mMul(mTrans(p.ex[0]*expT,p.ex[1]*expT,p.ex[2]*expT),p.base);}
+  const proj=mPersp(40*Math.PI/180,cv.width/cv.height,1,6000);
+  const cp=Math.cos(pitch);
+  const eye=[Math.sin(yaw)*cp*dist,Math.sin(pitch)*dist,Math.cos(yaw)*cp*dist];
+  const view=mLookAt(eye,[0,TY,0],[0,1,0]); // 视点略下移,框住剖切后的半边船体
+  const vp=mMul(proj,view);
+  gl.viewport(0,0,cv.width,cv.height);
+  gl.disable(gl.DEPTH_TEST);gl.depthMask(false);gl.disable(gl.BLEND);
+  gl.clearColor(0.012,0.018,0.04,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(bgProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER,bgBuf);gl.enableVertexAttribArray(bgLoc);
+  gl.vertexAttribPointer(bgLoc,2,gl.FLOAT,false,0,0);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+  gl.useProgram(stProg);
+  gl.uniformMatrix4fv(stUProj,false,proj);gl.uniformMatrix4fv(stUView,false,view);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stPosB);gl.enableVertexAttribArray(stAPos);
+  gl.vertexAttribPointer(stAPos,3,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stSzB);gl.enableVertexAttribArray(stASz);
+  gl.vertexAttribPointer(stASz,1,gl.FLOAT,false,0,0);
+  gl.bindBuffer(gl.ARRAY_BUFFER,stColB);gl.enableVertexAttribArray(stACol);
+  gl.vertexAttribPointer(stACol,3,gl.FLOAT,false,0,0);
+  gl.drawArrays(gl.POINTS,0,NSTAR);
+  gl.disable(gl.BLEND);
+  gl.depthMask(true);gl.enable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.enableVertexAttribArray(Apos);gl.enableVertexAttribArray(Anrm);
+  gl.uniformMatrix4fv(U.uProj,false,proj);gl.uniformMatrix4fv(U.uView,false,view);
+  gl.uniform3fv(U.uEye,eye);
+  gl.uniform1f(U.uClip,cut?1:0);gl.uniform3f(U.uClipN,0,1,0);
+  gl.uniform1f(U.uWire,wire?1:0);gl.uniform1f(U.uSection,0);
+  if(wire){
+    gl.disable(gl.CULL_FACE);
+    for(let i=0;i<parts.length;i++)drawPart(parts[i],gl.LINES);
+  }else{
+    gl.enable(gl.CULL_FACE);gl.cullFace(gl.BACK);
+    for(let i=0;i<parts.length;i++)drawPart(parts[i],gl.TRIANGLES);
+    if(cut){ // 剖切第二遍:只画背面并平涂橙色,模拟实体切口
+      gl.cullFace(gl.FRONT);gl.uniform1f(U.uSection,1);
+      for(let i=0;i<clipped.length;i++)drawPart(clipped[i],gl.TRIANGLES);
+    }
+  }
+  /* 标注:3D→2D 投影 + HTML overlay 连线 */
+  const W=cv.clientWidth,H=cv.clientHeight;
+  svg.setAttribute('width',W);svg.setAttribute('height',H);
+  ANNS.forEach(a=>{
+    const p=parts[P[a.part]];
+    const wpt=xform(p.model,a.p);
+    const c=xform(vp,wpt);
+    if(c[3]<=0.01){a.el.style.display='none';a.line.setAttribute('opacity','0');
+      a.dot.setAttribute('opacity','0');return;}
+    const sx=(c[0]/c[3]*0.5+0.5)*W,sy=(1-(c[1]/c[3]*0.5+0.5))*H;
+    let lx2=sx+a.dx,ly2=sy+a.dy;
+    lx2=Math.max(10,Math.min(W-330,lx2));
+    ly2=Math.max(24,Math.min(H-24,ly2));
+    a.el.style.display='block';a.el.style.left=lx2+'px';a.el.style.top=ly2+'px';
+    const lw=a.el.offsetWidth;
+    const ex2=(a.dx>=0)?lx2:lx2+lw;
+    a.line.setAttribute('opacity','0.85');a.line.setAttribute('x1',sx);
+    a.line.setAttribute('y1',sy);a.line.setAttribute('x2',ex2);a.line.setAttribute('y2',ly2);
+    a.dot.setAttribute('opacity','1');a.dot.setAttribute('cx',sx);a.dot.setAttribute('cy',sy);});
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
